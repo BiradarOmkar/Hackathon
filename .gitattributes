@@ -1,0 +1,11 @@
+# Ensure consistent line endings for all text files
+* text=auto
+
+# Specific overrides (optional)
+*.js text eol=lf
+*.jsx text eol=lf
+*.ts text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.md text eol=lf
