@@ -1,156 +1,134 @@
 /**
  * ZenFlow Feature Extractor
  * ─────────────────────────
- * Mirrors the Python feature engineering pipeline EXACTLY.
- * Your friend's ML model was trained on these features — never change
- * the feature names or calculation logic without syncing with the model.
+ * ⚠️  EXACTLY mirrors the Python notebook's extract_features() function.
+ *     Feature names, order, and calculations must never diverge from training.
+ *
+ * Notebook source: HistGradientBoostingClassifier trained on these 30 features.
  *
  * Input : array of raw interaction events (5-second window)
- * Output: flat feature object ready for ML prediction
+ * Output: flat feature object — sent directly to Python model server
  */
 
-export const WINDOW_MS = 5000; // must match training window
+export const WINDOW_MS = 5000; // must match WINDOW = 5000 in notebook
 
 /**
- * Compute features from a single time window of events.
- * @param {Array} events - raw event objects from frontend
- * @returns {Object} feature vector
+ * Mirrors Python extract_features(window) exactly.
+ * @param {Array} events - raw event objects [{type, x, y, key, timestamp}]
+ * @returns {Object} 30-feature vector matching notebook column order
  */
 export function extractFeatures(events) {
   const features = {};
+  const total = events.length || 1;
 
-  // ── COUNT FEATURES ──────────────────────────────────────────────
-  const mouseMoves = events.filter((e) => e.type === "mouse_move");
-  const clicks     = events.filter((e) => e.type === "click");
-  const keydowns   = events.filter((e) => e.type === "key_down");
-  const scrolls    = events.filter((e) => e.type === "scroll");
+  // ── EVENT COUNTS (matches notebook exactly) ──────────────────────
+  const mouseMoves   = events.filter((e) => e.type === "mouse_move");
+  const clicks       = events.filter((e) => e.type === "click");
+  const keydowns     = events.filter((e) => e.type === "key_down");
+  const scrolls      = events.filter((e) => e.type === "scroll");
 
   features.mouse_moves = mouseMoves.length;
   features.clicks      = clicks.length;
   features.keystrokes  = keydowns.length;
   features.scrolls     = scrolls.length;
 
-  const total = events.length || 1;
-
-  // ── RATIO FEATURES ──────────────────────────────────────────────
+  // ── RATIOS ───────────────────────────────────────────────────────
   features.event_density = total;
-  features.mouse_ratio   = features.mouse_moves / total;
-  features.key_ratio     = features.keystrokes  / total;
+  features.mouse_ratio   = features.mouse_moves / Math.max(total, 1);
+  features.key_ratio     = features.keystrokes  / Math.max(total, 1);
+  features.click_ratio   = features.clicks      / Math.max(total, 1);
+  features.scroll_ratio  = features.scrolls     / Math.max(total, 1);
 
-  // ── MOUSE DYNAMICS ───────────────────────────────────────────────
+  // ── MOUSE MOVEMENT FEATURES ──────────────────────────────────────
   if (mouseMoves.length > 1) {
-    const dists = [];
-    const speeds = [];
-    for (let i = 1; i < mouseMoves.length; i++) {
-      const dx = mouseMoves[i].x - mouseMoves[i - 1].x;
-      const dy = mouseMoves[i].y - mouseMoves[i - 1].y;
-      const d  = Math.sqrt(dx * dx + dy * dy);
-      dists.push(d);
-      speeds.push(d);
-    }
-    features.mouse_speed    = mean(dists);
-    features.mouse_variance = variance(dists);
-    features.speed_std      = std(speeds);
+    const dx   = [];
+    const dy   = [];
+    const dist = [];
 
-    // direction changes (zig-zag = confusion signal)
-    let dirChanges = 0;
-    const dxArr = mouseMoves.slice(1).map((e, i) => e.x - mouseMoves[i].x);
-    const dyArr = mouseMoves.slice(1).map((e, i) => e.y - mouseMoves[i].y);
-    for (let i = 1; i < dxArr.length; i++) {
-      if (Math.sign(dxArr[i]) !== Math.sign(dxArr[i - 1]) ||
-          Math.sign(dyArr[i]) !== Math.sign(dyArr[i - 1])) {
-        dirChanges++;
-      }
+    for (let i = 1; i < mouseMoves.length; i++) {
+      const ddx = mouseMoves[i].x - mouseMoves[i - 1].x;
+      const ddy = mouseMoves[i].y - mouseMoves[i - 1].y;
+      dx.push(ddx);
+      dy.push(ddy);
+      dist.push(Math.sqrt(ddx * ddx + ddy * ddy));
     }
-    features.direction_changes = dirChanges;
+
+    features.mouse_speed    = mean(dist);
+    features.mouse_variance = variance(dist);
+    features.mouse_max_dist = Math.max(...dist);
+    features.mouse_path_len = dist.reduce((a, b) => a + b, 0);
+
+    const angles = dx.map((x, i) => Math.atan2(dy[i], x));
+    const angleChanges = [];
+    for (let i = 1; i < angles.length; i++) {
+      angleChanges.push(Math.abs(angles[i] - angles[i - 1]));
+    }
+    features.direction_changes = angleChanges.filter((a) => a > Math.PI / 4).length;
+    features.avg_angle_change  = angleChanges.length ? mean(angleChanges) : 0;
+
+    const xs = mouseMoves.map((e) => e.x);
+    const ys = mouseMoves.map((e) => e.y);
+    features.x_range = Math.max(...xs) - Math.min(...xs);
+    features.y_range = Math.max(...ys) - Math.min(...ys);
   } else {
     features.mouse_speed       = 0;
     features.mouse_variance    = 0;
-    features.speed_std         = 0;
+    features.mouse_max_dist    = 0;
+    features.mouse_path_len    = 0;
     features.direction_changes = 0;
+    features.avg_angle_change  = 0;
+    features.x_range           = 0;
+    features.y_range           = 0;
   }
 
-  // ── INTENSITY FEATURES ───────────────────────────────────────────
+  // ── CLICK FEATURES ────────────────────────────────────────────────
+  if (clicks.length > 1) {
+    const sortedClicks = [...clicks].sort((a, b) => a.timestamp - b.timestamp);
+    const ct = [];
+    for (let i = 1; i < sortedClicks.length; i++) {
+      ct.push(sortedClicks[i].timestamp - sortedClicks[i - 1].timestamp);
+    }
+    features.click_interval_mean = mean(ct);
+    features.click_interval_std  = std(ct);
+    features.rapid_clicks        = ct.filter((t) => t < 300).length;
+  } else {
+    features.click_interval_mean = 0;
+    features.click_interval_std  = 0;
+    features.rapid_clicks        = 0;
+  }
+
+  // ── TYPING & INTENSITY FEATURES ───────────────────────────────────
+  features.typing_speed       = features.keystrokes / 5.0;
+  features.click_rate         = features.clicks / 5.0;
   features.movement_intensity = features.mouse_speed * features.mouse_moves;
   features.click_intensity    = features.clicks / (features.mouse_moves + 1);
 
-  // ── TYPING FEATURES ──────────────────────────────────────────────
-  features.typing_speed = features.keystrokes / 5.0; // per second
-  features.click_rate   = features.clicks / 5.0;
+  // ── TIME GAP FEATURES ─────────────────────────────────────────────
+  const timestamps = [...events].map((e) => e.timestamp).sort((a, b) => a - b);
 
-  // ── BACKSPACE / ERROR FEATURES (frustration signal) ──────────────
-  const backspaces = keydowns.filter(
-    (e) => e.key === "Backspace" || e.key === "Delete"
-  );
-  features.backspace_count = backspaces.length;
-  features.backspace_ratio = backspaces.length / (features.keystrokes + 1);
-
-  // ── TIME GAP FEATURES ────────────────────────────────────────────
-  const timestamps = events.map((e) => e.timestamp).sort((a, b) => a - b);
   if (timestamps.length > 1) {
-    const gaps = [];
-    for (let i = 1; i < timestamps.length; i++) {
-      gaps.push(timestamps[i] - timestamps[i - 1]);
-    }
-    features.avg_time_gap = mean(gaps);
-    features.std_time_gap = std(gaps);
-
-    // pauses > 1s = confusion signal
-    features.pauses       = gaps.filter((g) => g > 1000).length;
-    // micro-pauses 200-800ms = hesitation
-    features.micro_pauses = gaps.filter((g) => g > 200 && g < 800).length;
-
-    // stop-start (pause 800-2000ms = confused, then resumes)
-    features.stop_start   = gaps.filter((g) => g > 800 && g < 2000).length;
+    const dt = [];
+    for (let i = 1; i < timestamps.length; i++) dt.push(timestamps[i] - timestamps[i - 1]);
+    features.avg_time_gap = mean(dt);
+    features.std_time_gap = std(dt);
+    features.max_time_gap = Math.max(...dt);
+    features.pauses       = dt.filter((g) => g > 1000).length;
+    features.micro_pauses = dt.filter((g) => g > 200).length;
   } else {
     features.avg_time_gap = 0;
     features.std_time_gap = 0;
+    features.max_time_gap = 0;
     features.pauses       = 0;
     features.micro_pauses = 0;
-    features.stop_start   = 0;
   }
 
-  // ── COMPOSITE FEATURES ───────────────────────────────────────────
-
-  // burstiness: rapid activity → frustration
+  // ── BURSTINESS ────────────────────────────────────────────────────
   features.burstiness = features.mouse_moves / (features.pauses + 1);
-
-  // erratic ratio: chaotic vs smooth
-  features.erratic_ratio = features.pauses / (features.mouse_moves + 1);
-
-  // movement consistency: focus signal (smooth = high)
-  features.movement_consistency = 1 / (features.mouse_variance + 1);
-
-  // activity balance: focus = balanced keyboard + mouse
-  features.activity_balance =
-    features.keystrokes / (features.mouse_moves + 1);
-
-  // interaction diversity: engagement level
-  features.interaction_diversity =
-    (features.mouse_moves + features.clicks + features.keystrokes) /
-    (features.event_density + 1);
-
-  // ── RAGE CLICK DETECTION ─────────────────────────────────────────
-  // Rapid clicks in same area = frustration
-  let rageClicks = 0;
-  for (let i = 2; i < clicks.length; i++) {
-    const dt = clicks[i].timestamp - clicks[i - 2].timestamp;
-    const dx = Math.abs(clicks[i].x - clicks[i - 2].x);
-    const dy = Math.abs(clicks[i].y - clicks[i - 2].y);
-    if (dt < 1500 && dx < 50 && dy < 50) rageClicks++;
-  }
-  features.rage_clicks       = rageClicks;
-  features.rage_click_ratio  = rageClicks / (features.clicks + 1);
-
-  // ── DWELL TIME (hover hesitancy) ─────────────────────────────────
-  features.field_dwell = events
-    .filter((e) => e.type === "field_focus_duration")
-    .reduce((sum, e) => sum + (e.duration || 0), 0);
 
   return features;
 }
 
-// ── MATH HELPERS ─────────────────────────────────────────────────────
+// ── MATH HELPERS (match numpy behaviour) ─────────────────────────────
 function mean(arr) {
   return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
 }
@@ -164,25 +142,30 @@ function std(arr) {
 }
 
 /**
- * Build sliding windows from an event buffer.
- * @param {Array}  buffer    - all recent events sorted by timestamp
- * @param {number} windowMs  - window size in ms (default 5000)
- * @param {number} stepMs    - step size in ms (default 2500, 50% overlap)
- * @returns {Array} array of feature vectors
+ * Extract features from the most recent WINDOW_MS of the event buffer.
+ * Called every 2s by server.js.
  */
-export function buildWindows(buffer, windowMs = WINDOW_MS, stepMs = 2500) {
-  if (!buffer.length) return [];
-  const windows = [];
-  const start = buffer[0].timestamp;
-  const end   = buffer[buffer.length - 1].timestamp;
+export function extractFromBuffer(buffer) {
+  const now    = Date.now();
+  const window = buffer.filter((e) => e.timestamp >= now - WINDOW_MS);
+  if (window.length < 5) return null;
+  return extractFeatures(window);
+}
 
-  for (let t = start; t < end; t += stepMs) {
-    const w = buffer.filter(
-      (e) => e.timestamp >= t && e.timestamp < t + windowMs
-    );
-    if (w.length >= 5) {
-      windows.push(extractFeatures(w));
-    }
-  }
-  return windows;
+/**
+ * Returns the ordered feature array matching notebook's X.columns order.
+ */
+export const FEATURE_ORDER = [
+  "mouse_moves", "clicks", "keystrokes", "scrolls",
+  "event_density", "mouse_ratio", "key_ratio", "click_ratio", "scroll_ratio",
+  "mouse_speed", "mouse_variance", "mouse_max_dist", "mouse_path_len",
+  "direction_changes", "avg_angle_change", "x_range", "y_range",
+  "click_interval_mean", "click_interval_std", "rapid_clicks",
+  "typing_speed", "click_rate", "movement_intensity", "click_intensity",
+  "avg_time_gap", "std_time_gap", "max_time_gap",
+  "pauses", "micro_pauses", "burstiness",
+];
+
+export function toFeatureArray(featureObj) {
+  return FEATURE_ORDER.map((k) => featureObj[k] ?? 0);
 }

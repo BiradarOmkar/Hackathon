@@ -1,117 +1,140 @@
 /**
  * ZenFlow Emotion Engine
- * ──────────────────────
- * ⚠️  INTEGRATION POINT — replace predictEmotion() with your friend's model.
- *
- * Output contract:
- * {
- *   emotion:     "frustration" | "confusion" | "focus" | "idle",
- *   confidence:  0.0–1.0,
- *   scores: {
- *     frustration: 0.0–1.0,
- *     confusion:   0.0–1.0,
- *     focus:       0.0–1.0,
- *     idle:        0.0–1.0,
- *   },
- *   erraticScore: 0.0–1.0
- * }
+ * Calls Python model server (model_server.py) → emotion_model.pkl
+ * Falls back to heuristic if server is unreachable.
  */
 
-// ── UI ACTION MAP ────────────────────────────────────────────────────
+import http from "http";
+
 export const UI_ACTIONS = {
   frustration: {
-    action:   "show_zen_modal",
+    action: "show_zen_modal",
     severity: "high",
-    message:  "We see your flight to Chicago was canceled. Take a breath.",
-    cta:      "Instantly claim your next seat — no booking reference needed",
+    message: "We see your flight to Chicago was canceled. Take a breath.",
+    cta: "Instantly claim your next seat — no booking reference needed",
     ctaLabel: "Claim Next Available Flight →",
   },
   confusion: {
-    action:   "show_contextual_help",
+    action: "show_contextual_help",
     severity: "medium",
-    message:  "Need help? We can guide you step by step.",
-    cta:      "Let us find your options automatically",
+    message: "Need help? We can guide you step by step.",
+    cta: "Let us find your options automatically",
     ctaLabel: "Show Me My Options",
   },
   focus: {
-    action:   "remove_distractions",
+    action: "remove_distractions",
     severity: "low",
-    message:  null,
-    cta:      null,
+    message: null,
+    cta: null,
     ctaLabel: null,
   },
   idle: {
-    action:   "gentle_nudge",
+    action: "gentle_nudge",
     severity: "low",
-    message:  "Still looking? We have 4 seats left on the next flight.",
-    cta:      null,
+    message: "Still looking? We have 4 seats left on the next flight.",
+    cta: null,
     ctaLabel: null,
   },
 };
 
-/**
- * REPLACE THIS FUNCTION WITH YOUR FRIEND'S MODEL
- */
-function predictEmotion(features) {
-  // Placeholder heuristic — replace with actual model call
-  return ruleBasedHeuristic(features);
+export async function classify(features) {
+  try {
+    const prediction = await callModelServer(features);
+    const uiAction = UI_ACTIONS[prediction.emotion] || UI_ACTIONS.idle;
+    return { ...prediction, uiAction };
+  } catch (err) {
+    console.warn(
+      "[EmotionEngine] Model server unreachable — fallback heuristic:",
+      err.message
+    );
+    const prediction = fallbackHeuristic(features);
+    const uiAction = UI_ACTIONS[prediction.emotion] || UI_ACTIONS.idle;
+    return { ...prediction, uiAction };
+  }
 }
 
-function ruleBasedHeuristic(f) {
-  const frustrationScore = clamp(
-    f.rage_click_ratio  * 3.0 +
-    f.backspace_ratio   * 2.0 +
-    f.erratic_ratio     * 1.5 +
-    (f.burstiness > 10 ? 0.3 : 0) +
-    (f.rage_clicks > 2  ? 0.4 : 0)
-  );
+function callModelServer(features) {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify({ features });
+    const options = {
+      hostname: "localhost",
+      port: 8000,
+      path: "/predict",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      },
+    };
 
-  const confusionScore = clamp(
-    (f.pauses / 5)          * 2.0 +
-    (f.stop_start / 5)      * 1.5 +
-    (f.direction_changes / 20) * 1.5 +
-    f.erratic_ratio         * 1.0 +
-    (f.micro_pauses / 10)   * 0.5
-  );
+    const req = http.request(options, (res) => {
+      let data = "";
+      res.on("data", (chunk) => {
+        data += chunk;
+      });
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(data);
+          parsed.erraticScore = computeErraticScore(parsed.scores || {});
+          resolve(parsed);
+        } catch {
+          reject(new Error("Invalid JSON from model server"));
+        }
+      });
+    });
 
+    req.on("error", reject);
+    req.setTimeout(500, () => {
+      req.destroy();
+      reject(new Error("Model server timeout"));
+    });
+
+    req.write(body);
+    req.end();
+  });
+}
+
+function computeErraticScore(scores) {
+  return Math.min(
+    1,
+    (scores.frustration || 0) * 0.6 + (scores.confusion || 0) * 0.4
+  );
+}
+
+function fallbackHeuristic(f) {
+  const fScore = clamp(
+    (f.rapid_clicks / 5) * 2.5 +
+      (f.direction_changes / 20) * 1.5 +
+      (f.burstiness > 15 ? 0.4 : 0)
+  );
+  const cScore = clamp(
+    (f.pauses / 5) * 2.0 +
+      (f.micro_pauses / 10) * 1.0 +
+      (f.max_time_gap > 2000 ? 0.4 : 0)
+  );
   const focusScore = clamp(
-    f.movement_consistency  * 1.5 +
-    f.interaction_diversity * 1.5 +
-    (f.pauses === 0 ? 0.5 : 0) +
-    (f.rage_clicks === 0 ? 0.3 : 0)
+    (f.event_density > 50 ? 0.4 : 0) +
+      (f.pauses === 0 ? 0.4 : 0) +
+      (f.rapid_clicks === 0 ? 0.3 : 0)
   );
 
-  const idleScore = clamp(
-    f.event_density < 10 ? 1.0 : 0
-  );
-
-  const raw = { frustration: frustrationScore, confusion: confusionScore, focus: focusScore, idle: idleScore };
+  const raw = { frustration: fScore, confusion: cScore, focus: focusScore, idle: 0.1 };
   const scores = softmax(raw);
-  const emotion    = argmax(scores);
-  const confidence = scores[emotion];
-  const erraticScore = clamp(frustrationScore * 0.6 + confusionScore * 0.4);
-
-  return { emotion, confidence, scores, erraticScore };
+  const emotion = argmax(scores);
+  return { emotion, confidence: scores[emotion], scores, erraticScore: computeErraticScore(scores) };
 }
 
-/**
- * Attach UI action to prediction result.
- */
-export function classify(features) {
-  const prediction = predictEmotion(features);
-  const uiAction   = UI_ACTIONS[prediction.emotion] || UI_ACTIONS.idle;
-  return { ...prediction, uiAction };
+function clamp(v, lo = 0, hi = 1) {
+  return Math.max(lo, Math.min(hi, v));
 }
-
-// ── HELPERS ──────────────────────────────────────────────────────────
-function clamp(v, lo = 0, hi = 1) { return Math.max(lo, Math.min(hi, v)); }
 
 function softmax(obj) {
-  const keys   = Object.keys(obj);
-  const vals   = keys.map((k) => obj[k]);
-  const expSum = vals.reduce((s, v) => s + Math.exp(v), 0);
-  const out    = {};
-  keys.forEach((k) => { out[k] = Math.exp(obj[k]) / expSum; });
+  const keys = Object.keys(obj);
+  const expSum = keys.reduce((sum, k) => sum + Math.exp(obj[k]), 0);
+  const out = {};
+  keys.forEach((k) => {
+    out[k] = Math.exp(obj[k]) / expSum;
+  });
   return out;
 }
 
